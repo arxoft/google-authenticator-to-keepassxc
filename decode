@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# decode — Decode Google Authenticator export QR code image(s)
+#
+# Usage:
+#   ./decode <image.jpg|png|...> [<image2> ...]
+#   ./decode --csv <image.jpg|png|...> [<image2> ...]
+#
+# Options:
+#   --csv   Output a KeePassXC-compatible CSV instead of the human-readable format
+#
+# Dependencies (must be installed):
+#   - zbarimg  (package: zbar-tools)  — reads QR codes from image files
+#   - python3  (stdlib only)          — decodes the protobuf payload
+#
+# The script is entirely offline; no secrets leave your machine.
+
+set -euo pipefail
+
+# ── Argument check ────────────────────────────────────────────────────────────
+CSV_MODE=0
+IMAGES=()
+
+for arg in "$@"; do
+  if [[ "$arg" == "--csv" ]]; then
+    CSV_MODE=1
+  else
+    IMAGES+=("$arg")
+  fi
+done
+
+if [[ ${#IMAGES[@]} -eq 0 ]]; then
+  echo "Usage: $0 [--csv] <image-file> [<image2> ...]" >&2
+  exit 1
+fi
+
+for IMAGE in "${IMAGES[@]}"; do
+  if [[ ! -f "$IMAGE" ]]; then
+    echo "Error: file not found: $IMAGE" >&2
+    exit 1
+  fi
+done
+
+# ── Dependency check ──────────────────────────────────────────────────────────
+if ! command -v zbarimg &>/dev/null; then
+  echo "Error: 'zbarimg' not found. Install it with:" >&2
+  echo "  sudo apt install zbar-tools   # Debian/Ubuntu" >&2
+  echo "  brew install zbar             # macOS" >&2
+  exit 1
+fi
+
+if ! command -v python3 &>/dev/null; then
+  echo "Error: 'python3' not found." >&2
+  exit 1
+fi
+
+# ── Collect URIs from all images ──────────────────────────────────────────────
+URIS=()
+for IMAGE in "${IMAGES[@]}"; do
+  URI=$(zbarimg --quiet --raw "$IMAGE" 2>/dev/null | head -n1 | tr -d '[:space:]')
+
+  if [[ -z "$URI" ]]; then
+    echo "Error: no QR code detected in '$IMAGE'." >&2
+    exit 1
+  fi
+
+  if [[ "$URI" != otpauth-migration://* ]]; then
+    echo "Error: QR code in '$IMAGE' does not appear to be a Google Authenticator export." >&2
+    echo "       Got URI scheme: ${URI%%:*}" >&2
+    exit 1
+  fi
+
+  URIS+=("$URI")
+done
+
+# ── Decode the protobuf payload (pure Python, no third-party libraries) ───────
+python3 - "$CSV_MODE" "${URIS[@]}" <<'PYTHON'
+import sys, base64, urllib.parse
+
+# ── Minimal protobuf wire-format decoder ──────────────────────────────────────
+def decode_varint(data, pos):
+    result, shift = 0, 0
+    while pos < len(data):
+        b = data[pos]; pos += 1
+        result |= (b & 0x7F) << shift
+        shift += 7
+        if not (b & 0x80):
+            break
+    return result, pos
+
+def read_length_delimited(data, pos):
+    length, pos = decode_varint(data, pos)
+    return data[pos:pos + length], pos + length
+
+def decode_message(data):
+    """Generic protobuf message → {field_number: [values]}."""
+    pos = 0
+    fields: dict = {}
+    while pos < len(data):
+        tag, pos = decode_varint(data, pos)
+        field_number = tag >> 3
+        wire_type   = tag & 0x07
+        if wire_type == 0:          # varint
+            val, pos = decode_varint(data, pos)
+        elif wire_type == 2:        # length-delimited
+            val, pos = read_length_delimited(data, pos)
+        elif wire_type == 5:        # 32-bit
+            val = int.from_bytes(data[pos:pos + 4], 'little'); pos += 4
+        elif wire_type == 1:        # 64-bit
+            val = int.from_bytes(data[pos:pos + 8], 'little'); pos += 8
+        else:
+            break  # unknown wire type — stop parsing
+        fields.setdefault(field_number, []).append(val)
+    return fields
+
+# ── RFC 4648 Base32 encoder ───────────────────────────────────────────────────
+def encode_base32(b: bytes) -> str:
+    alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+    bits  = ''.join(f'{x:08b}' for x in b)
+    chars = [alpha[int(bits[i:i + 5].ljust(5, '0'), 2)] for i in range(0, len(bits), 5)]
+    while len(chars) % 8:
+        chars.append('=')
+    return ''.join(chars)
+
+# ── Enum maps (from google_auth.proto) ────────────────────────────────────────
+ALGORITHMS   = {0: 'SHA1', 1: 'SHA1', 2: 'SHA256', 3: 'SHA512', 4: 'MD5'}
+DIGIT_COUNTS = {0: '6', 1: '6', 2: '8', 3: '7'}
+OTP_TYPES    = {0: 'UNSPECIFIED', 1: 'HOTP', 2: 'TOTP'}
+
+# ── CSV helper ────────────────────────────────────────────────────────────────
+def csv_quote(s: str) -> str:
+    return '"' + s.replace('"', '""') + '"'
+
+def build_otpauth(name_s, issuer_s, secret_b32, algo_s, digits_s, type_s, counter=None):
+    """Build a full otpauth:// URI."""
+    otp_type = type_s.lower() if type_s in ('TOTP', 'HOTP') else 'totp'
+
+    # Strip issuer prefix from name if GA stored it as "Issuer:name"
+    clean_name = name_s
+    if issuer_s and name_s.startswith(issuer_s + ':'):
+        clean_name = name_s[len(issuer_s) + 1:]
+
+    # Label: "issuer:name" (colon kept unencoded per otpauth spec)
+    if issuer_s:
+        label = urllib.parse.quote(issuer_s, safe='') + ':' + urllib.parse.quote(clean_name, safe='')
+    else:
+        label = urllib.parse.quote(clean_name, safe='')
+
+    params = {
+        'secret': secret_b32,
+        'algorithm': algo_s,
+        'digits': digits_s,
+        'period': '30',
+    }
+    if issuer_s:
+        params['issuer'] = issuer_s
+    if otp_type == 'hotp' and counter is not None:
+        params['counter'] = str(counter)
+        del params['period']
+    qs = '&'.join(f'{k}={urllib.parse.quote(str(v), safe="")}' for k, v in params.items())
+    return f'otpauth://{otp_type}/{label}?{qs}'
+
+# ── Parse all URIs passed as arguments ───────────────────────────────────────
+csv_mode = sys.argv[1] == '1'
+uris = sys.argv[2:]
+
+all_accounts = []
+
+for uri in uris:
+    parsed     = urllib.parse.urlparse(uri)
+    qs         = urllib.parse.parse_qs(parsed.query)
+    data_param = qs.get('data', [None])[0]
+
+    if not data_param:
+        print('Error: URI is missing the "data" query parameter.', file=sys.stderr)
+        sys.exit(1)
+
+    payload_bytes = base64.b64decode(data_param + '==')
+    migration     = decode_message(payload_bytes)
+    all_accounts.extend(migration.get(1, []))
+
+if not all_accounts:
+    print('No OTP accounts found in payload.')
+    sys.exit(0)
+
+# ── Parse each account entry ──────────────────────────────────────────────────
+parsed_accounts = []
+for raw in all_accounts:
+    acc     = decode_message(raw)
+    secret  = acc.get(1, [b''])[0]
+    name    = acc.get(2, [b''])[0]
+    issuer  = acc.get(3, [b''])[0]
+    algo    = acc.get(4, [0])[0]
+    digits  = acc.get(5, [0])[0]
+    otp_t   = acc.get(6, [0])[0]
+    counter = acc.get(7, [None])[0]
+
+    name_s     = name.decode('utf-8',   errors='replace') if isinstance(name,   bytes) else str(name)
+    issuer_s   = issuer.decode('utf-8', errors='replace') if isinstance(issuer, bytes) else str(issuer)
+    secret_b32 = encode_base32(secret) if secret else ''
+    type_s     = OTP_TYPES.get(otp_t   if isinstance(otp_t,  int) else 0, 'TOTP')
+    algo_s     = ALGORITHMS.get(algo   if isinstance(algo,   int) else 0, 'SHA1')
+    digits_s   = DIGIT_COUNTS.get(digits if isinstance(digits, int) else 0, '6')
+
+    parsed_accounts.append((name_s, issuer_s, secret_b32, type_s, algo_s, digits_s, counter))
+
+# ── Output ────────────────────────────────────────────────────────────────────
+if csv_mode:
+    # KeePassXC CSV: Group, Title, Username, Password, URL, Notes, TOTP
+    print('"Group","Title","Username","Password","URL","Notes","TOTP"')
+    for name_s, issuer_s, secret_b32, type_s, algo_s, digits_s, counter in parsed_accounts:
+        title    = issuer_s if issuer_s else name_s
+        # Strip "Issuer:" prefix GA sometimes embeds in the name field
+        clean_name = name_s
+        if issuer_s and name_s.startswith(issuer_s + ':'):
+            clean_name = name_s[len(issuer_s) + 1:]
+        username = clean_name
+        otp_uri  = build_otpauth(name_s, issuer_s, secret_b32, algo_s, digits_s, type_s, counter)
+        print(','.join([
+            csv_quote('Root'),
+            csv_quote(title),
+            csv_quote(username),
+            csv_quote(''),   # Password
+            csv_quote(''),   # URL
+            csv_quote(''),   # Notes
+            csv_quote(otp_uri),
+        ]))
+else:
+    SEP = '─' * 60
+    print(f'\n{SEP}')
+    print(f'  Google Authenticator Export  —  {len(parsed_accounts)} account(s)')
+    print(SEP)
+
+    for idx, (name_s, issuer_s, secret_b32, type_s, algo_s, digits_s, counter) in enumerate(parsed_accounts, 1):
+        print(f'\n  [{idx}] {issuer_s or name_s}')
+        print(f'  {"Name":<10} {name_s}')
+        if issuer_s:
+            print(f'  {"Issuer":<10} {issuer_s}')
+        print(f'  {"Secret":<10} {secret_b32 or "(empty)"}')
+        print(f'  {"Type":<10} {type_s}   Algorithm: {algo_s}   Digits: {digits_s}')
+        if type_s == 'HOTP' and counter is not None:
+            print(f'  {"Counter":<10} {counter}')
+
+    print(f'\n{SEP}\n')
+PYTHON
